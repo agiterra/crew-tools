@@ -209,8 +209,8 @@ export async function isRemoteAliveChecked(name: string, t: RemoteTarget): Promi
  *
  * `killPrefix` is "" for a same-uid local kill, or `sudo -n -u <uid>` for a
  * cross-uid target. `run` executes a POSIX-sh string and returns its stdout.
- * Returns the count of processes still in the group after SIGKILL + a settle
- * (init reaps the killed children near-instantly); 0 = tree confirmed dead.
+ * Returns the count of live processes still in the group or the snapshotted
+ * descendant set after SIGKILL and a recheck window; 0 = tree confirmed dead.
  * NOTE: does NOT quit the screen wrapper itself — screen sits in its own pgid,
  * so the caller still runs `screen -X quit` after.
  */
@@ -219,18 +219,102 @@ async function reapTree(
   killPrefix: string,
   run: (cmd: string) => Promise<string>,
 ): Promise<number> {
-  const snippet =
+  const out = await run(shWrap(reapTreeSnippet(screenPid, killPrefix)));
+  return parseSurvivors(out);
+}
+
+/**
+ * POSIX-sh fragments shared by reapTree and terminateTree. Exported for the real-process test only.
+ *
+ * ⛔ THE PROCESS GROUP IS NOT THE TREE. A runtime may start a child in its OWN session/group
+ * (setsid, detached spawn): Codex's app-server and the playwright-mcp it starts did exactly that on
+ * EC2 (rv-7309, Baguette 1047271), so `kill -<pgid>` missed them and they outlived agent_stop. So
+ * before any signal the snippet snapshots every DESCENDANT of the screen child by a ppid walk
+ * (`$d`), signals the group AND each snapshotted pid, and counts both. A grandchild that was
+ * already reparented to init before the snapshot is out of reach of this walk; that is a known
+ * limit, stated here rather than hidden.
+ *
+ * ⛔ A ZOMBIE IS NOT A SURVIVOR, AND ONE LOOK IS NOT A VERDICT. `pgrep -g` lists zombies, and a
+ * killed process can take longer than a fixed settle to be reaped, so the old single count after
+ * 0.3 s reported "survived kill" for trees that a recheck a moment later found empty. The count
+ * now excludes state Z and is re-taken for up to ~3 s; only a count that stays non-zero is reported.
+ */
+export function descendantsSnippet(): string {
+  // $c = screen child. Breadth-first ppid walk; $d ends as a space-separated pid list incl. $c.
+  return (
+    `d=""; q="$c"; ` +
+    `while [ -n "$q" ]; do d="$d $q"; n=""; ` +
+    `for p in $q; do n="$n $(pgrep -P "$p" 2>/dev/null)"; done; ` +
+    `q=$(echo $n); done; `
+  );
+}
+
+/** Sets $s = live (non-zombie) members of group $g plus live snapshotted pids in $d, each counted once. */
+export function liveCountSnippet(): string {
+  return (
+    `s=$(ps -A -o pid= -o pgid= -o stat= 2>/dev/null | awk -v g="$g" -v d="$d" ` +
+    `'BEGIN{n=split(d,a," "); for(i=1;i<=n;i++) w[a[i]]=1} ` +
+    `$3 !~ /^Z/ && ($2==g || ($1 in w)) {c++} END{print c+0}'); `
+  );
+}
+
+export function reapTreeSnippet(screenPid: number, killPrefix: string): string {
+  return (
     `c=$(pgrep -P ${screenPid} | head -1); ` +
     `if [ -z "$c" ]; then echo "SURV=0"; else ` +
     `g=$(ps -o pgid= -p "$c" | tr -d " "); ` +
     `if [ -z "$g" ]; then echo "SURV=0"; else ` +
-    `${killPrefix} kill -TERM -"$g" 2>/dev/null; sleep 0.5; ` +
-    `${killPrefix} kill -KILL -"$g" 2>/dev/null; sleep 0.3; ` +
-    `echo "SURV=$(pgrep -g "$g" 2>/dev/null | wc -l | tr -d " ")"; ` +
-    `fi; fi`;
-  const out = await run(snippet);
+    descendantsSnippet() +
+    `${killPrefix} kill -TERM -"$g" $d 2>/dev/null; sleep 0.5; ` +
+    `${killPrefix} kill -KILL -"$g" $d 2>/dev/null; ` +
+    `i=0; while :; do sleep 0.3; ` + liveCountSnippet() +
+    `if [ "$s" = "0" ] || [ "$i" -ge 10 ]; then break; fi; i=$((i + 1)); done; ` +
+    `echo "SURV=$s"; ` +
+    `fi; fi`
+  );
+}
+
+export function terminateTreeSnippet(screenPid: number, killPrefix: string, timeoutMs: number): string {
+  const polls = Math.max(1, Math.ceil(timeoutMs / 250));
+  return (
+    `c=$(pgrep -P ${screenPid} | head -1); ` +
+    `if [ -z "$c" ]; then echo "SURV=0"; else ` +
+    `g=$(ps -o pgid= -p "$c" | tr -d " "); ` +
+    `if [ -z "$g" ]; then echo "SURV=0"; else ` +
+    descendantsSnippet() +
+    // SIGTERM goes to the group only: a bridge runtime's own handler is the clean path for its
+    // children. The detached descendants are COUNTED, so a handler that leaves them alive makes
+    // the caller escalate to reapTree, which signals them directly.
+    `${killPrefix} kill -TERM -"$g" 2>/dev/null; ` +
+    `i=0; while [ "$i" -lt ${polls} ]; do ` + liveCountSnippet() +
+    `if [ "$s" = "0" ]; then echo "SURV=0"; exit 0; fi; ` +
+    `sleep 0.25; i=$((i + 1)); ` +
+    `done; ` + liveCountSnippet() +
+    // The TERM window expired. Descendants OUTSIDE the group are killed HERE, while this snapshot
+    // still names them: once the group dies they are reparented to init and the caller's reap,
+    // which walks from the screen pid, can no longer find them. Any that outlive KILL are named.
+    `x=""; for p in $d; do pg=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d " "); ` +
+    `if [ -n "$pg" ] && [ "$pg" != "$g" ]; then x="$x $p"; fi; done; ` +
+    `u=""; if [ -n "$x" ]; then ${killPrefix} kill -KILL $x 2>/dev/null; j=0; while :; do sleep 0.3; u=""; ` +
+    `for p in $x; do st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d " "); ` +
+    `case "$st" in ""|Z*) ;; *) u="$u $p";; esac; done; ` +
+    `if [ -z "$u" ] || [ "$j" -ge 10 ]; then break; fi; j=$((j + 1)); done; fi; ` +
+    `echo "SURV=$s UNREACH=$(echo $u)"; ` +
+    `fi; fi`
+  );
+}
+
+/** Run a snippet under /bin/sh whatever the outer shell is: the local-sudo path runs zsh -lc,
+ *  which does not word-split `$q`/`$d`, and a remote login shell is whatever that host says. */
+export function shWrap(snippet: string): string {
+  return `/bin/sh -c '${snippet.replace(/'/g, `'\\''`)}'`;
+}
+
+function parseSurvivors(out: string): number {
   const m = out.match(/SURV=(\d+)/);
-  return m ? parseInt(m[1], 10) : 0;
+  // No SURV line = the snippet did not run to its end. That is UNKNOWN, never "0 survivors".
+  if (!m) throw new Error(`process-tree reap printed no SURV line (could not observe the tree): ${JSON.stringify(out.slice(0, 300))}`);
+  return parseInt(m[1], 10);
 }
 
 /**
@@ -245,23 +329,14 @@ async function terminateTree(
   timeoutMs: number,
   run: (cmd: string) => Promise<string>,
 ): Promise<number> {
-  const polls = Math.max(1, Math.ceil(timeoutMs / 250));
-  const snippet =
-    `c=$(pgrep -P ${screenPid} | head -1); ` +
-    `if [ -z "$c" ]; then echo "SURV=0"; else ` +
-    `g=$(ps -o pgid= -p "$c" | tr -d " "); ` +
-    `if [ -z "$g" ]; then echo "SURV=0"; else ` +
-    `${killPrefix} kill -TERM -"$g" 2>/dev/null; ` +
-    `i=0; while [ "$i" -lt ${polls} ]; do ` +
-    `n=$(pgrep -g "$g" 2>/dev/null | wc -l | tr -d " "); ` +
-    `if [ "$n" = "0" ]; then echo "SURV=0"; exit 0; fi; ` +
-    `sleep 0.25; i=$((i + 1)); ` +
-    `done; ` +
-    `echo "SURV=$(pgrep -g "$g" 2>/dev/null | wc -l | tr -d " ")"; ` +
-    `fi; fi`;
-  const out = await run(snippet);
-  const m = out.match(/SURV=(\d+)/);
-  return m ? parseInt(m[1], 10) : 0;
+  const out = await run(shWrap(terminateTreeSnippet(screenPid, killPrefix, timeoutMs)));
+  const unreach = out.match(/UNREACH=([\d ]*\d)/);
+  if (unreach) {
+    // Fail closed: these pids left the agent's process group, survived SIGKILL, and no later
+    // step can find them from the screen pid. Throwing keeps the agent row for a manual reap.
+    throw new Error(`detached descendant(s) of screen pid ${screenPid} survived SIGKILL and are no longer reachable from the agent's process group: ${unreach[1]}`);
+  }
+  return parseSurvivors(out);
 }
 
 /**
