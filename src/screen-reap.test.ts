@@ -76,6 +76,30 @@ test("terminate times out, kills the detached TERM-ignoring descendant itself, a
   expect(await runSh(shWrap(reapTreeSnippet(t.top, "")))).toContain("SURV=0");
 }, 20_000);
 
+// The cross-uid path prefixes the kill with `sudo -n -u X`, so the EXTERNAL kill binary runs, never
+// the shell builtin. procps-ng 4.0.4 /usr/bin/kill (Ubuntu, EC2) returns 0 and signals NOTHING for
+// `kill -TERM -<pgid>` without `--` (Baguette 1047319: rv-7309 "survived kill (4 live)"). The prefix
+// "env" reproduces that path without sudo. Discriminating on Linux; macOS /bin/kill passes either way.
+test("terminate via an external kill binary signals the group (procps needs --)", async () => {
+  const t = await makeTree();
+  const out = await runSh(shWrap(terminateTreeSnippet(t.top, "env", 1000)));
+  expect(out).toMatch(/SURV=1 UNREACH=\s*$/m);
+  expect(alive(t.win)).toBe(false);
+  expect(alive(t.same)).toBe(false);
+  expect(alive(t.det)).toBe(false);
+}, 20_000);
+
+test("every group kill in the snippets is `env kill -SIG -- -$g`", () => {
+  for (const s of [reapTreeSnippet(1, "sudo -n -u x"), terminateTreeSnippet(1, "sudo -n -u x", 1000)]) {
+    const kills = s.match(/kill [^;]*/g) ?? [];
+    expect(kills.length).toBeGreaterThan(0);
+    for (const k of kills) {
+      if (k.includes('"$g"')) expect(k).toMatch(/^kill -(TERM|KILL) -- -"\$g"/);
+    }
+    expect(s).not.toMatch(/(^|[^v] )kill -/);
+  }
+});
+
 test("shWrap survives single quotes in the snippet", async () => {
   expect(await runSh(shWrap(`echo 'a b'`))).toBe("a b\n");
 });
