@@ -42,6 +42,21 @@ import { readFileSync } from "fs";
 import { join } from "path";
 import { sshRun, type RemoteTarget } from "./screen.js";
 
+/** Single-quote a word for the remote shell. */
+const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * The shell command that reads a file in the target's home AS ITS OWNER (`sudo -n -u <runAsUid>`), never as root.
+ * Root was wrong twice over: a least-privileged service uid (EC2 crewsvc may sudo only AS _ephemeral) gets
+ * "a password is required", the empty output reads as "missing", and every claude-code spawn is refused
+ * (EC2 12-18, Baguette 1047138). And a root read of a path the lane uid controls is a root read oracle: the
+ * lane plants a symlink and the service reads any root-only file. Exported for tests.
+ */
+export function ownerReadCommand(t: RemoteTarget, path: string): string {
+  if (!t.runAsUid) throw new Error("crew: a credential read needs runAsUid (the home owner); none given");
+  return `sudo -n -u ${shq(t.runAsUid)} cat ${shq(path)} 2>/dev/null`;
+}
+
 /**
  * Where a claude-code agent will read its subscription credential. `account`
  * (spawn env CLAUDE_ACCOUNT=<slot>) points at the fan's per-slot copy
@@ -145,7 +160,7 @@ export async function hasSetupToken(target: CredentialTarget): Promise<boolean> 
       return false;
     }
   }
-  const out = await sshRun(target.target, `sudo -n cat ${path} 2>/dev/null`);
+  const out = await sshRun(target.target, ownerReadCommand(target.target, path));
   return out.trim() !== "";
 }
 
@@ -162,7 +177,7 @@ export async function readCredential(target: CredentialTarget): Promise<string |
   // Remote: the file is mode 600 owned by runAsUid; the SSH user holds NOPASSWD
   // sudo (same transport as the spawn itself). `2>/dev/null` + empty-string
   // fallback means an absent/unreadable file reads as null.
-  const out = await sshRun(target.target, `sudo -n cat ${path} 2>/dev/null`);
+  const out = await sshRun(target.target, ownerReadCommand(target.target, path));
   return out.trim() === "" ? null : out;
 }
 

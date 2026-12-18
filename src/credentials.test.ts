@@ -7,6 +7,7 @@ import {
   credentialPath,
   readCredential,
   assertClaudeCredentialLive,
+  ownerReadCommand,
 } from "./credentials";
 
 const HOUR = 3600_000;
@@ -154,5 +155,22 @@ describe("credentialPath — per-lane account (CLAUDE_ACCOUNT)", () => {
     writeFileSync(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "t", expiresAt: Date.now() - HOUR } }));
     await expect(assertClaudeCredentialLive({ kind: "local", home })).resolves.toBeUndefined();
     rmSync(home, { recursive: true, force: true });
+  });
+});
+
+describe("ownerReadCommand — reads as the home owner, never as root", () => {
+  const t = { sshHost: "h", runAsUid: "_ephemeral" };
+  test("sudo -u the owner, path quoted", () => {
+    expect(ownerReadCommand(t, "/Users/_ephemeral/.claude/accounts/work.credentials.json"))
+      .toBe("sudo -n -u '_ephemeral' cat '/Users/_ephemeral/.claude/accounts/work.credentials.json' 2>/dev/null");
+  });
+  test("never a bare root sudo", () => {
+    expect(ownerReadCommand(t, "/x")).not.toMatch(/sudo -n cat/);
+  });
+  test("a quote in the uid or path cannot break out", () => {
+    expect(ownerReadCommand({ sshHost: "h", runAsUid: "a'b" }, "/p'q")).toBe(`sudo -n -u 'a'\\''b' cat '/p'\\''q' 2>/dev/null`);
+  });
+  test("no runAsUid -> throws (a root read is never the fallback)", () => {
+    expect(() => ownerReadCommand({ sshHost: "h", runAsUid: "" }, "/x")).toThrow(/runAsUid/);
   });
 });
