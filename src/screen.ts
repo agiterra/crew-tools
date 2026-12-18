@@ -265,8 +265,8 @@ export function reapTreeSnippet(screenPid: number, killPrefix: string): string {
     `g=$(ps -o pgid= -p "$c" | tr -d " "); ` +
     `if [ -z "$g" ]; then echo "SURV=0"; else ` +
     descendantsSnippet() +
-    `${killPrefix} kill -TERM -"$g" $d 2>/dev/null; sleep 0.5; ` +
-    `${killPrefix} kill -KILL -"$g" $d 2>/dev/null; ` +
+    `${killPrefix} env kill -TERM -- -"$g" $d 2>/dev/null; sleep 0.5; ` +
+    `${killPrefix} env kill -KILL -- -"$g" $d 2>/dev/null; ` +
     `i=0; while :; do sleep 0.3; ` + liveCountSnippet() +
     `if [ "$s" = "0" ] || [ "$i" -ge 10 ]; then break; fi; i=$((i + 1)); done; ` +
     `echo "SURV=$s"; ` +
@@ -285,7 +285,7 @@ export function terminateTreeSnippet(screenPid: number, killPrefix: string, time
     // SIGTERM goes to the group only: a bridge runtime's own handler is the clean path for its
     // children. The detached descendants are COUNTED, so a handler that leaves them alive makes
     // the caller escalate to reapTree, which signals them directly.
-    `${killPrefix} kill -TERM -"$g" 2>/dev/null; ` +
+    `${killPrefix} env kill -TERM -- -"$g" 2>/dev/null; ` +
     `i=0; while [ "$i" -lt ${polls} ]; do ` + liveCountSnippet() +
     `if [ "$s" = "0" ]; then echo "SURV=0"; exit 0; fi; ` +
     `sleep 0.25; i=$((i + 1)); ` +
@@ -295,7 +295,7 @@ export function terminateTreeSnippet(screenPid: number, killPrefix: string, time
     // which walks from the screen pid, can no longer find them. Any that outlive KILL are named.
     `x=""; for p in $d; do pg=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d " "); ` +
     `if [ -n "$pg" ] && [ "$pg" != "$g" ]; then x="$x $p"; fi; done; ` +
-    `u=""; if [ -n "$x" ]; then ${killPrefix} kill -KILL $x 2>/dev/null; j=0; while :; do sleep 0.3; u=""; ` +
+    `u=""; if [ -n "$x" ]; then ${killPrefix} env kill -KILL $x 2>/dev/null; j=0; while :; do sleep 0.3; u=""; ` +
     `for p in $x; do st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d " "); ` +
     `case "$st" in ""|Z*) ;; *) u="$u $p";; esac; done; ` +
     `if [ -z "$u" ] || [ "$j" -ge 10 ]; then break; fi; j=$((j + 1)); done; fi; ` +
