@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { parseScreenList, liveSessions, pidLooksAlive, classifyRemotePidProbe, aliveFromProbe, requireObserved, ScreenProbeUnavailable, classifyRemoteRead, REMOTE_HC_FAILED, REMOTE_CAT_FAILED, decodeArgvLines } from "./screen";
+import { parseScreenList, liveSessions, pidLooksAlive, classifyRemotePidProbe, aliveFromProbe, requireObserved, ScreenProbeUnavailable, classifyRemoteRead, REMOTE_HC_FAILED, REMOTE_CAT_FAILED, REMOTE_HC_EMPTY, decodeArgvLines } from "./screen";
 
 // Regression tests for 24f3d06: screen_alive reported dead sockets as alive.
 // A socket is not a session — the parser used to DISCARD the state field, and
@@ -257,6 +257,11 @@ describe("classifyRemoteRead — an unreadable screen is never a blank one", () 
     expect(r).toEqual({ ok: false, reason: "no screen session 'wire-x' under uid '_ephemeral'" });
   });
   test("readback failed -> error, not blank", () => expect(c(REMOTE_CAT_FAILED).ok).toBe(false));
+  test("empty hardcopy file (write refused, e.g. Ubuntu protected_regular) -> error, never a blank screen", () => {
+    const r = c(REMOTE_HC_EMPTY);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toContain("empty hardcopy of 'wire-x'");
+  });
   test("ssh failure -> error", () => expect(c(255, "", "ssh: connect to host x port 22: Connection refused")).toEqual({ ok: false, reason: "ssh to the target failed" }));
   test("unknown non-zero -> error, never text", () => expect(c(1, "partial").ok).toBe(false));
   test("stderr is categorised, never echoed", () => {

@@ -427,6 +427,7 @@ export async function pollRemoteSessionPid(
 // Exit codes the remote read uses to say WHICH step failed (distinct from ssh's 255 and a shell's 1/2/126/127).
 export const REMOTE_HC_FAILED = 73;
 export const REMOTE_CAT_FAILED = 74;
+export const REMOTE_HC_EMPTY = 75;
 
 export type RemoteRead = { ok: true; text: string } | { ok: false; reason: string };
 
@@ -449,6 +450,7 @@ export function classifyRemoteRead(r: SshRunResult, name: string, runAsUid: stri
     if (/No screen session found/i.test(err)) return { ok: false, reason: `no screen session '${name}' under uid '${runAsUid}'` };
     return { ok: false, reason: `screen hardcopy as '${runAsUid}' failed` };
   }
+  if (r.exitCode === REMOTE_HC_EMPTY) return { ok: false, reason: `screen as '${runAsUid}' wrote an empty hardcopy of '${name}' (the write was refused or has not landed yet), not a blank screen` };
   if (r.exitCode === REMOTE_CAT_FAILED) return { ok: false, reason: `the hardcopy of '${name}' could not be read back (neither cat nor sudo -n cat)` };
   if (r.exitCode === 255) return { ok: false, reason: `ssh to the target failed` };
   return { ok: false, reason: `remote read exited ${r.exitCode}` };
@@ -456,18 +458,31 @@ export function classifyRemoteRead(r: SshRunResult, name: string, runAsUid: stri
 
 /** Read the screen buffer of a remote session (hardcopy + cat in one round-trip). Throws when it could not look. */
 export async function readRemoteOutput(name: string, t: RemoteTarget): Promise<string> {
-  // The CALLER creates the file (mktemp) mode 0602 and screen, running as the target uid, writes into it. So the file
+  // The CALLER creates the file (in its own mktemp -d dir) mode 0622 and screen, running as the target uid, writes into it. So the file
   // stays the caller's: the caller reads it as owner and can delete it, and no third uid (nor the target) can read it.
   // ⛔ WHY (Brioche 726755, 2026-10-16): screen used to CREATE the file as the target uid; the caller's `rm -f` then
   // failed in sticky /tmp, silenced by 2>/dev/null, and 127 world-readable hardcopies piled up across 4 uids.
   // A failed delete is reported on stderr, never silenced.
+  // ⛔ WHY the private DIRECTORY and mode 0622 (EC2 Ubuntu, 2026-12-18): screen (target uid) failed to write the
+  // hardcopy SILENTLY (-X still exits 0), cat read 0 bytes, every cross-uid read came back "" — and
+  // autoConfirmDevChannel, seeing no "Enter to confirm", never pressed Enter: every EC2 claude lane sat at the
+  // dev-channel prompt until someone sent Enter by hand (eng-7313 lost 8.5 min). TWO causes, each sufficient:
+  //  1. fs.protected_regular=2 (Ubuntu default): the kernel refuses an O_CREAT open, by a uid that is neither file
+  //     owner nor dir owner, of a file in a sticky world-writable dir (/tmp). Fixed by a caller-owned 0711 dir: not
+  //     sticky; others can traverse it but not list it. (Measured: 0622 in /tmp itself still reads 0 bytes.)
+  //  2. On Linux a new file takes the CALLER's primary group (agiterra) and the target uid is in it, so the file's
+  //     GROUP bits apply, not "other": 0602 gave it no write. (macOS gives a /tmp file the dir's group, wheel, so
+  //     it never showed there.) 0622: write-only to group and others, still readable by the caller alone.
+  // A 0-byte read is a failed write, never a blank screen (a live screen's hardcopy always has rows), so it exits
+  // with its own code instead of returning "".
   const tmpl = `/tmp/screen-hc-${name}.XXXXXX`;
   const r = await sshRunStatus(
     t,
-    `tmp=$(mktemp ${tmpl}) && chmod 602 "$tmp" || exit ${REMOTE_CAT_FAILED}; ` +
-      `hc=$(${remoteScreen(t)} -S ${name} -X hardcopy "$tmp" 2>&1) || { printf '%s\\n' "$hc" >&2; rm -f "$tmp"; exit ${REMOTE_HC_FAILED}; }; ` +
-      `sleep 0.3; cat "$tmp" 2>/dev/null || { rm -f "$tmp"; exit ${REMOTE_CAT_FAILED}; }; ` +
-      `rm -f "$tmp" || printf 'screen-hc: could not delete %s\\n' "$tmp" >&2; exit 0`,
+    `dir=$(mktemp -d ${tmpl}) && chmod 711 "$dir" && tmp="$dir/hc" && : > "$tmp" && chmod 622 "$tmp" || exit ${REMOTE_CAT_FAILED}; ` +
+      `hc=$(${remoteScreen(t)} -S ${name} -X hardcopy "$tmp" 2>&1) || { printf '%s\\n' "$hc" >&2; rm -rf "$dir"; exit ${REMOTE_HC_FAILED}; }; ` +
+      `sleep 0.3; [ -s "$tmp" ] || { sleep 0.7; [ -s "$tmp" ]; } || { rm -rf "$dir"; exit ${REMOTE_HC_EMPTY}; }; ` +
+      `cat "$tmp" 2>/dev/null || { rm -rf "$dir"; exit ${REMOTE_CAT_FAILED}; }; ` +
+      `rm -rf "$dir" || printf 'screen-hc: could not delete %s\\n' "$dir" >&2; exit 0`,
   );
   const read = classifyRemoteRead(r, name, t.runAsUid);
   if (!read.ok) throw new Error(`cannot read screen '${name}': ${read.reason}`);
