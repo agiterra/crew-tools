@@ -52,8 +52,10 @@ export async function createCrewRpcWriter(opts: CrewRpcWriterOptions = {}): Prom
   // grok-wire already holds AGENT_ID's Wire SSE. Do not open another.
   // MCP children send RPC through the sidecar unix hatch, which signs
   // rpc.request on the existing connection and correlates rpc.reply.
-  if (process.env.GROK_WIRE_BRIDGE === "1") {
-    const sock =
+  if (process.env.CODEX_WIRE_BRIDGE === "1" || process.env.CODEX_RPC_SOCK || process.env.GROK_WIRE_BRIDGE === "1") {
+    const codex = process.env.CODEX_WIRE_BRIDGE === "1" || !!process.env.CODEX_RPC_SOCK;
+    if (codex && !process.env.CODEX_RPC_SOCK) throw new Error("CODEX_RPC_SOCK missing; refusing a second Wire connection");
+    const sock = process.env.CODEX_RPC_SOCK ??
       process.env.GROK_RPC_SOCK ??
       join(process.env.HOME ?? "/tmp", ".wire", "grok-bridge", `${agentId}.rpc.sock`);
     const destFixed = dest;
@@ -63,11 +65,15 @@ export async function createCrewRpcWriter(opts: CrewRpcWriterOptions = {}): Prom
         let buf = "";
         const timer = setTimeout(() => {
           c.destroy();
-          reject(new Error(`GROK_RPC_SOCK ${method} to ${target} timed out after ${timeoutMs ?? 120000}ms`));
+          reject(new Error(`Crew RPC socket ${method} to ${target} timed out after ${timeoutMs ?? 120000}ms`));
         }, timeoutMs ?? 120_000);
         c.on("error", (e) => {
           clearTimeout(timer);
           reject(e);
+        });
+        c.on("close", () => {
+          clearTimeout(timer);
+          reject(new Error("Crew RPC socket closed before a response"));
         });
         c.on("data", (chunk) => {
           buf += chunk.toString();
